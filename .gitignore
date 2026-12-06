@@ -1,0 +1,6 @@
+.env
+.venv/
+__pycache__/
+test_canvas.png
+grid_preview.png
+.DS_Store
