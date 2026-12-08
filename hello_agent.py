@@ -10,8 +10,10 @@ from google.genai import types
 load_dotenv()  # copy the values in .env into os.environ
 
 # 1. MODEL: how ADK talks to the Lehmus server (through LiteLLM)
+MODEL_ID = os.environ.get("LEHMUS_MODEL", "jwwqblcgkizlhxjjbkcp")   # set in .env
+
 model = LiteLlm(
-    model="openai/jwwqblcgkizlhxjjbkcp",
+    model=f"openai/{MODEL_ID}",
     api_base=os.environ["LEHMUS_API_BASE"],
     api_key=os.environ["LEHMUS_API_KEY"],
 )

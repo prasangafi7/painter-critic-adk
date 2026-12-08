@@ -10,20 +10,23 @@ from google.adk.tools import exit_loop
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFont                    # GRID
 
-from painter_tools import canvas, PAINTER_TOOLS
+from painter_tools import canvas, PAINTER_TOOLS, CRITIC_TOOLS
 from prompts import CRITIC_INSTRUCTION, PAINTER_INSTRUCTION
 
 load_dotenv()
 
 # ---------- The model: the same "brain" for both agents ----------
+MODEL_ID = os.environ.get("LEHMUS_MODEL", "jwwqblcgkizlhxjjbkcp")   # set in .env
+
 model = LiteLlm(
-    model="openai/jwwqblcgkizlhxjjbkcp",
+    model=f"openai/{MODEL_ID}",
     api_base=os.environ["LEHMUS_API_BASE"],
     api_key=os.environ["LEHMUS_API_KEY"],
 )
 
 OUTPUT_DIR = "rounds"
 MAX_ROUNDS = 30
+MAX_CRITIC_CHECKS = 6   # pixel/scan checks the Critic may make per review
 
 # GRID: settings for the measuring grid shown to the models
 GRID_SCALE = 3     # show the canvas 3x larger (200 -> 600 px)
@@ -88,10 +91,51 @@ def attach_canvas(callback_context: CallbackContext, llm_request: LlmRequest):
 
 
 # ---------- The Critic's "fresh eyes" ----------
+CRITIC_TOOL_NAMES = {t.__name__ for t in CRITIC_TOOLS} | {"exit_loop"}
+
+
+def _is_own_tool_step(content: types.Content) -> bool:
+    """True for the Critic's OWN tool calls and their results in this review."""
+    for part in content.parts or []:
+        call = part.function_call or part.function_response
+        if call and call.name in CRITIC_TOOL_NAMES:
+            return True
+    return False
+
+
 def critic_view(callback_context: CallbackContext, llm_request: LlmRequest):
-    """Critic sees ONLY the current canvas: no Painter summary, no history."""
+    """Critic sees the current canvas plus its OWN checks: no Painter summary, no history.
+
+    Order of the request: [canvas image] -> [critic tool call] -> [tool result] -> ...
+    Without keeping its own steps, the Critic would never see what its
+    measurements returned and would just measure again.
+    """
+    own_steps = [c for c in llm_request.contents if _is_own_tool_step(c)]
     llm_request.contents = []
-    return attach_canvas(callback_context, llm_request)
+    attach_canvas(callback_context, llm_request)      # the image comes first
+    llm_request.contents.extend(own_steps)            # then its own checks, in order
+    return None
+
+
+# ---------- The Critic's check limit ----------
+def limit_checks(tool, args, tool_context):
+    """Runs before every Critic tool call: at most MAX_CRITIC_CHECKS checks per review.
+
+    Enforced in code, not only in the prompt, so the Critic keeps LOOKING at the
+    image instead of measuring everything. exit_loop is never limited.
+    """
+    if tool.name == "exit_loop":
+        return None
+    review = tool_context.state.get("round", 0)
+    if tool_context.state.get("checks_review") != review:   # a new review: reset the counter
+        tool_context.state["checks_review"] = review
+        tool_context.state["checks_used"] = 0
+    used = tool_context.state["checks_used"]
+    if used >= MAX_CRITIC_CHECKS:
+        return {"result": f"Error: check limit reached ({MAX_CRITIC_CHECKS} per review). "
+                          "No more checks: write your feedback from the image and the results you have."}
+    tool_context.state["checks_used"] = used + 1
+    return None                                         # None = run the tool normally
 
 
 # ---------- Agent 1: the Painter ----------
@@ -109,9 +153,10 @@ critic = LlmAgent(
     name="critic",
     model=model,
     instruction=CRITIC_INSTRUCTION,
-    tools=[exit_loop],
+    tools=[*CRITIC_TOOLS, exit_loop],                  # read-only checks + stop; no drawing
     output_key="feedback",
     before_model_callback=critic_view,
+    before_tool_callback=limit_checks,
     include_contents="none",
 )
 

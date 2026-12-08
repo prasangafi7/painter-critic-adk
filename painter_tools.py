@@ -187,24 +187,106 @@ def fill_background(color: str) -> str:
         return f"Error: unknown color '{color}'. Use names like 'skyblue' or hex like '#87CEEB'."
 
 
-def get_pixel_color(x: int, y: int) -> str:
-    """Report the color currently at one point of the 200x200 canvas.
+# ---------- Inspection tools for the Critic (read-only: they never change the canvas) ----------
 
-    A test helper, not a Painter tool: the Painter sees the rendered image
-    each round, so it has no need to probe pixels. Kept for the self-test
-    and for scripted checks of a saved round.
+# Every color name Pillow knows, as (name, (r, g, b)). Built once, used to name colors.
+# The standard list has no plain "dark brown", so without it #5D4037 would be
+# named "darkolivegreen". One common extra name fixes that.
+_NAMED_COLORS = [(name, ImageColor.getrgb(name)) for name in sorted(ImageColor.colormap)]
+_NAMED_COLORS.append(("dark brown", (0x65, 0x43, 0x21)))
+
+
+def _color_name(rgb: tuple) -> str:
+    """Describe an (r, g, b) color in words: 'sienna' or '#8B5A2B (closest name: sienna)'.
+
+    A vision model names colors loosely (it called a saddlebrown door 'maroon').
+    Giving the exact hex AND the nearest named color removes the guesswork.
+    """
+    hex_code = "#{:02X}{:02X}{:02X}".format(*rgb)
+    name, best = min(_NAMED_COLORS,
+                     key=lambda nc: sum((a - b) ** 2 for a, b in zip(nc[1], rgb)))
+    if best == rgb:
+        return f"{name} {hex_code}"
+    return f"{hex_code} (closest name: {name})"
+
+
+def _runs(pixels: list, start: int) -> str:
+    """Group neighbouring pixels of the same color into (first, last, color) runs."""
+    parts = []
+    run_start, run_color = start, pixels[0]
+    for i, color in enumerate(pixels[1:], start=start + 1):
+        if color != run_color:
+            parts.append((run_start, i - 1, run_color))
+            run_start, run_color = i, color
+    parts.append((run_start, start + len(pixels) - 1, run_color))
+    return parts
+
+
+def get_pixel_color(x: int, y: int) -> str:
+    """Report the exact color at one point of the 200x200 canvas. Read-only.
+
+    Use it to CHECK a color you are unsure about, e.g. whether a door is really
+    saddlebrown or maroon. Coordinates: (0,0) is the TOP-LEFT corner; x grows
+    right, y grows DOWN.
 
     Args:
         x: x position to inspect (0-199).
         y: y position to inspect (0-199).
 
     Returns:
-        The color as a hex code like '#FF0000', or an error if the point is off the canvas.
+        The color name and hex code, or an error if the point is off the canvas.
     """
     if not _in_bounds(x, y):
         return f"Error: ({x},{y}) is outside the canvas. Use 0-{SIZE - 1} for both x and y."
-    r, g, b = canvas.getpixel((x, y))
-    return f"Pixel at ({x},{y}) is #{r:02X}{g:02X}{b:02X}."
+    return f"Pixel at ({x},{y}) is {_color_name(canvas.getpixel((x, y)))}."
+
+
+def scan_row(y: int, x1: int, x2: int) -> str:
+    """Scan one horizontal line and list the colors along it, left to right. Read-only.
+
+    Use it to MEASURE horizontal gaps exactly, e.g. how many pixels of wall are
+    between the window and the door. Each run of one color is listed with its
+    first and last x, so a gap 'x 81-89 sienna' is 9 pixels wide.
+
+    Args:
+        y: The row to scan (0-199).
+        x1: Start x (0-199).
+        x2: End x (0-199). The two ends may be given in any order.
+
+    Returns:
+        The color runs along the row, or an error.
+    """
+    if not _in_bounds(y, x1, x2):
+        return f"Error: coordinates must be 0-{SIZE - 1}."
+    left, right = sorted((x1, x2))
+    pixels = [canvas.getpixel((x, y)) for x in range(left, right + 1)]
+    runs = _runs(pixels, left)
+    return f"Row y={y}: " + " | ".join(
+        f"x {a}-{b} ({b - a + 1} px) {_color_name(c)}" for a, b, c in runs)
+
+
+def scan_column(x: int, y1: int, y2: int) -> str:
+    """Scan one vertical line and list the colors along it, top to bottom. Read-only.
+
+    Use it to MEASURE vertical gaps exactly, e.g. how many pixels of wall are
+    between the roof and the window. Each run of one color is listed with its
+    first and last y.
+
+    Args:
+        x: The column to scan (0-199).
+        y1: Start y (0-199).
+        y2: End y (0-199). The two ends may be given in any order.
+
+    Returns:
+        The color runs along the column, or an error.
+    """
+    if not _in_bounds(x, y1, y2):
+        return f"Error: coordinates must be 0-{SIZE - 1}."
+    top, bottom = sorted((y1, y2))
+    pixels = [canvas.getpixel((x, y)) for y in range(top, bottom + 1)]
+    runs = _runs(pixels, top)
+    return f"Column x={x}: " + " | ".join(
+        f"y {a}-{b} ({b - a + 1} px) {_color_name(c)}" for a, b, c in runs)
 
 
 def save_canvas(filename: str = "painting.png") -> str:
@@ -229,14 +311,21 @@ def save_canvas(filename: str = "painting.png") -> str:
         return f"Error: could not save '{filename}': {e}"
 
 
-# The functions the Painter agent is given. Everything else in this file is
-# harness or test code and stays out of the model's reach on purpose.
+# The functions each agent is given. Everything else in this file is
+# harness or test code and stays out of the models' reach on purpose.
 PAINTER_TOOLS = [
     fill_background,
     draw_rectangle,
     draw_circle,
     draw_triangle,
     draw_line,
+]
+
+# The Critic can LOOK closer, but never draw: all three only read the canvas.
+CRITIC_TOOLS = [
+    get_pixel_color,
+    scan_row,
+    scan_column,
 ]
 
 
@@ -271,7 +360,11 @@ if __name__ == "__main__":
     print(draw_circle(16, 135, 11, "darkgreen"))
     print(draw_circle(37, 135, 11, "darkgreen"))
     print(draw_text(5, 5, "my house"))
-    print(get_pixel_color(160, 40))                                 # expect #FFFF00 (yellow)
-    print(get_pixel_color(100, 190))                                # expect #228B22 (forestgreen)
+    print(get_pixel_color(160, 40))                                 # expect yellow #FFFF00
+    print(get_pixel_color(100, 190))                                # expect forestgreen #228B22
+    print(scan_row(130, 55, 115))                                   # wall | window | wall | door
+    print(scan_column(76, 100, 145))                                # wall | window | cross | ... | grass
+    print(scan_row(130, 300, 10))                                   # error: off canvas
     print(save_canvas("test_canvas.png"))
     print("Painter tools:", [t.__name__ for t in PAINTER_TOOLS])
+    print("Critic tools: ", [t.__name__ for t in CRITIC_TOOLS])
